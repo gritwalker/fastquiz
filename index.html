@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>쓱 플래시 퀴즈 (단순 버전)</title>
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script type="module">
+        // 이 앱은 Firebase를 사용하지 않고 브라우저 메모리와 입력창을 통해 데이터를 관리합니다.
+        
+        // 현재 인덱스는 다음에 나타날/보일 단어를 가리킵니다.
+        let quizWords = []; // Array of string words
+        let currentWordIndex = 0;
+        let quizInterval = null;
+        let flashDuration = 100; // Default: 0.1 seconds (100ms)
+        
+        const quizScreen = document.getElementById('quiz-screen');
+        const wordListTextarea = document.getElementById('word-list-input');
+        const durationInput = document.getElementById('flash-duration-input');
+        const listToggleBtn = document.getElementById('toggle-list-btn');
+        const appearBtn = document.getElementById('appear-btn');
+        const showBtn = document.getElementById('show-btn');
+        const nextWordBtn = document.getElementById('next-word-btn');
+        const saveBtn = document.getElementById('save-btn');
+
+        // Function to parse the comma-separated text input into a structured array
+        function parseWordList(text) {
+            return text.split(',')
+                .map(word => word.trim())
+                .filter(word => word.length > 0);
+        }
+        
+        // Updates the quiz screen content based on the current state
+        function updateQuizScreen(state, wordStr = null) {
+            if (!quizScreen) return;
+            
+            let content = '';
+            // 배경색은 항상 흰색 (bg-white)으로 유지
+            let classes = 'text-center p-8 bg-white'; 
+            
+            // Non-flashing states need to clear the screen and set content
+            if (state !== 'flashing') {
+                switch (state) {
+                    case 'ready': // 초기 상태 또는 목록 로드 후
+                    case 'next_ready': // '다음 단어' 버튼 클릭 후 대기 상태
+                        content = `<p class="mt-4 text-4xl font-bold text-gray-500">다음 단어 준비 완료</p>
+                                   <p class="mt-2 text-xl text-gray-400">나타내거나 보여주세요.</p>`;
+                        classes += ' flex flex-col justify-center items-center h-full bg-gray-100'; // 회색 배경
+                        break;
+                    case 'waiting':
+                        // 나타나기 후 대기 상태
+                        content = ``; 
+                        classes += ' flex flex-col justify-center items-center h-full bg-gray-100';
+                        break;
+                    case 'showing':
+                        // 보이기 상태 (단어가 중앙에 정지)
+                        content = `<p id="word-display" class="text-7xl md:text-8xl font-extrabold text-blue-800 tracking-tight whitespace-nowrap">${wordStr}</p>`;
+                        classes += ' flex flex-col justify-center items-center h-full bg-white';
+                        break;
+                    case 'no_words':
+                         content = `<span class="text-4xl md:text-6xl text-red-500">단어 목록이 비어 있습니다.</span>
+                                   <p class="mt-4 text-xl text-red-400">아래 입력창에 쉼표(,)로 구분하여 단어를 입력해주세요.</p>`;
+                        classes += ' flex flex-col justify-center items-center h-full bg-red-50';
+                        break;
+                }
+                // 기존 클래스를 덮어쓰지 않고, quiz-container에 설정된 고정 높이와 정렬 클래스를 유지합니다.
+                quizScreen.className = `quiz-container w-full bg-white rounded-xl shadow-2xl overflow-hidden border-4 border-gray-300 ${classes}`;
+                quizScreen.innerHTML = content;
+            } else {
+                // Flashing state
+                // 'flashing' 상태에서는 슬라이드 애니메이션을 위해 relative 및 overflow-hidden 필요
+                classes += ' text-gray-90- h-full relative overflow-hidden bg-white'; 
+                quizScreen.className = `quiz-container w-full bg-white rounded-xl shadow-2xl overflow-hidden border-4 border-gray-300 ${classes}`;
+            }
+        }
+
+        // 버튼 활성화/비활성화 및 텍스트 상태를 관리하는 함수
+        function updateButtonStates(state) {
+            const totalWords = quizWords.length;
+            const allDisabled = totalWords === 0;
+
+            appearBtn.disabled = allDisabled;
+            showBtn.disabled = allDisabled;
+            nextWordBtn.disabled = true; // Default for waiting/flashing/initial
+            saveBtn.disabled = false;
+            
+            if (state === 'flashing') {
+                appearBtn.disabled = true;
+                showBtn.disabled = true;
+                saveBtn.disabled = true;
+            } else if (state === 'showing') {
+                appearBtn.disabled = true;
+                showBtn.disabled = true;
+                nextWordBtn.disabled = allDisabled; // 보이기 상태일 때 다음 단어 클릭 가능
+                saveBtn.disabled = true;
+            } else if (state === 'waiting' || state === 'next_ready' || state === 'ready') { 
+                 // 플래시가 끝났거나 '다음 단어' 클릭 후 대기 상태일 때
+                appearBtn.disabled = allDisabled;
+                showBtn.disabled = allDisabled;
+                nextWordBtn.disabled = allDisabled; // 다음 단어는 '보이기' 상태에서만 활성화되도록 변경
+            }
+            
+            // 모든 버튼 텍스트에서 횟수/인덱스 정보 제거
+            appearBtn.textContent = `나타나기`;
+            showBtn.textContent = `보이기`;
+            nextWordBtn.textContent = `다음 단어`;
+        }
+
+        // --- Quiz Control Functions ---
+        
+        // 단어를 화면 중앙에서 빠르게 나타났다가 사라지게 하는 함수 (슬라이드로 복원)
+        function runFlashCycle(wordStr) {
+            updateQuizScreen('flashing'); // Set layout for flashing
+
+            flashDuration = parseInt(durationInput.value, 10);
+            if (isNaN(flashDuration) || flashDuration < 10) flashDuration = 10; // 최소 10ms로 설정
+
+            updateButtonStates('flashing');
+
+            // 1. Create the word element container
+            const wordDisplay = document.createElement('p');
+            wordDisplay.id = 'word-display';
+            wordDisplay.textContent = wordStr;
+            
+            // --- Ultra-Fast Slide Animation Implementation (Left to Right) ---
+            // text-blue-800 -> text-gray-400 로 변경하여 글자색을 연하게 만듭니다.
+            wordDisplay.className = 'absolute top-1/2 text-7xl md:text-8xl font-extrabold text-gray-400 tracking-tight whitespace-nowrap opacity-100';
+
+            // 2. Clear screen and append word
+            quizScreen.innerHTML = '';
+            // 슬라이드 애니메이션을 위해 flex 중앙 정렬 제거
+            quizScreen.classList.remove('flex', 'justify-center', 'items-center'); 
+            quizScreen.appendChild(wordDisplay);
+
+            const durationSeconds = flashDuration / 1000;
+            
+            // Initial position (off-screen LEFT) and no transition
+            // translate(-100%, -50%)로 설정하여 요소의 왼쪽 경계가 화면 왼쪽 경계에 오도록 조정
+            wordDisplay.style.transform = 'translate(-100%, -50%)'; 
+            wordDisplay.style.transition = 'none';
+            
+            void wordDisplay.offsetWidth; // Force reflow (necessary to reset transition state)
+
+            // Set transition for the rapid slide
+            wordDisplay.style.transition = `transform ${durationSeconds}s linear`; 
+            
+            // Trigger the animation: slide to the right (beyond the right edge)
+            // translateX(100vw)를 사용하여 화면 오른쪽 밖으로 완전히 이동
+            wordDisplay.style.transform = 'translateX(100vw) translateY(-50%)'; 
+            // --- END Ultra-Fast Slide Animation Implementation ---
+
+            // Step 3: Stop flashing (clear screen) after the duration
+            quizInterval = setTimeout(() => {
+                stopQuiz();
+                
+                // 단어가 지나간 후, 대기 상태로 전환
+                updateQuizScreen('waiting');
+                
+                // 버튼 상태 업데이트: 나타나기/보이기 다시 가능
+                updateButtonStates('waiting'); 
+                
+            }, flashDuration);
+        }
+
+        function stopQuiz() {
+            if (quizInterval) {
+                clearTimeout(quizInterval);
+                quizInterval = null;
+            }
+        }
+
+        // 나타나기 버튼 핸들러 (플래시)
+        function handleAppear() {
+            if (quizWords.length === 0) {
+                updateQuizScreen('no_words');
+                return;
+            }
+            
+            // 현재 인덱스를 유효 범위(0 ~ length-1)로 조정 (무한 루프)
+            currentWordIndex = currentWordIndex % quizWords.length;
+            
+            // 단어 플래시 시작
+            runFlashCycle(quizWords[currentWordIndex]);
+        }
+        
+        // 보이기 버튼 핸들러 (정지)
+        function handleShow() {
+            if (quizWords.length === 0) {
+                updateQuizScreen('no_words');
+                return;
+            }
+
+            // 현재 인덱스를 유효 범위(0 ~ length-1)로 조정 (무한 루프)
+            currentWordIndex = currentWordIndex % quizWords.length;
+            
+            // 단어 정지 상태로 보여주기
+            showCurrentWord(quizWords[currentWordIndex]);
+        }
+
+        // 현재 단어를 화면 중앙에 정지해서 보여주는 로직
+        function showCurrentWord(wordStr) {
+            stopQuiz();
+            updateQuizScreen('showing', wordStr);
+            updateButtonStates('showing');
+        }
+
+        // 다음 단어 버튼 핸들러 (대기 상태로 전환)
+        function handleNextWord() {
+            if (quizWords.length === 0) return;
+            
+            // 1. 현재 인덱스를 다음 단어로 이동시키고 무한 루프 처리
+            currentWordIndex = (currentWordIndex + 1) % quizWords.length;
+            
+            // 2. 다음 단어가 즉시 플래시되지 않고 대기 상태로 전환
+            updateQuizScreen('next_ready');
+            
+            // 3. 버튼 상태 업데이트 (나타나기/보이기/다음 단어 버튼 다시 활성화)
+            updateButtonStates('next_ready'); 
+        }
+
+
+        // Function to handle saving/parsing the input text
+        function saveWordList() {
+            const rawText = wordListTextarea.value;
+            const newWords = parseWordList(rawText);
+            
+            if (rawText.trim().length > 0 && newWords.length === 0) {
+                 document.getElementById('save-status').textContent = '저장 실패: 쉼표(,)로 단어를 구분하여 입력해주세요.';
+                 document.getElementById('save-status').classList.remove('text-green-500');
+                 document.getElementById('save-status').classList.add('text-red-500');
+                 return;
+            }
+
+            // Local update of the words array
+            quizWords = newWords;
+            currentWordIndex = 0; // Reset index on new list load
+            
+            // Display status message
+            document.getElementById('save-status').textContent = `단어 ${newWords.length}개가 저장되었습니다!`;
+            document.getElementById('save-status').classList.remove('text-red-500');
+            document.getElementById('save-status').classList.add('text-green-500');
+            
+            // Reset state to ready
+            updateQuizScreen('ready');
+            updateButtonStates('initial');
+        }
+
+        // Toggles the visibility of the word list input area
+        function toggleWordListVisibility() {
+            const inputContainer = document.getElementById('input-container');
+            const isVisible = inputContainer.classList.contains('hidden');
+            
+            if (isVisible) {
+                inputContainer.classList.remove('hidden');
+                listToggleBtn.textContent = '▲ 입력창 숨기기 (교사용)';
+            } else {
+                inputContainer.classList.add('hidden');
+                listToggleBtn.textContent = '▼ 입력창 보이기 (교사용)';
+            }
+        }
+        
+        // Function to load default words on initialization
+        function initializeApp() {
+            // Attach event listeners to buttons
+            appearBtn.addEventListener('click', handleAppear);
+            showBtn.addEventListener('click', handleShow);
+            nextWordBtn.addEventListener('click', handleNextWord);
+            saveBtn.addEventListener('click', saveWordList);
+            listToggleBtn.addEventListener('click', toggleWordListVisibility);
+            
+            // Load initial words from the textarea (using a default if empty)
+            const initialText = wordListTextarea.value.trim() || "사과, 바나나, 어휘, 집중, 기억력, 초고속, 시각화"; 
+            wordListTextarea.value = initialText; // Put default back if it was empty
+
+            // Parse and set the initial word list
+            quizWords = parseWordList(initialText);
+            
+            // Set initial screen state and buttons
+            updateQuizScreen('ready');
+            updateButtonStates('initial');
+
+            console.log(`Initialized with ${quizWords.length} words.`);
+        }
+
+        // Start the application on window load
+        window.onload = initializeApp;
+    </script>
+    <style>
+        /* Set a fixed height of 600px for the quiz display container */
+        .quiz-container {
+            height: 600px; /* 600px로 고정 */
+            min-height: 600px;
+        }
+        /* Custom scrollbar for better look */
+        textarea::-webkit-scrollbar {
+            width: 8px;
+        }
+        textarea::-webkit-scrollbar-thumb {
+            background-color: #9ca3af;
+            border-radius: 4px;
+        }
+        textarea::-webkit-scrollbar-track {
+            background-color: #f3f4f6;
+        }
+    </style>
+</head>
+<body class="bg-gray-100 min-h-screen p-4 md:p-8 font-sans">
+
+    <div class="max-w-4xl mx-auto">
+        <header class="mb-6 border-b pb-4">
+            <h1 class="text-4xl font-extrabold text-gray-800 tracking-tight">
+                쓱 플래시 퀴즈 (단순 버전)
+            </h1>
+            <p class="text-gray-500 mt-1">단어를 입력하고, 초고속으로 스쳐 지나가게 하거나 정지시켜 집중력을 높입니다.</p>
+        </header>
+
+        <!-- Quiz Display Area (Fixed Height, Always White BG, Relative container for sliding) -->
+        <!-- Fixed height is applied here -->
+        <div id="quiz-screen" class="quiz-container w-full bg-white rounded-xl shadow-2xl overflow-hidden border-4 border-gray-300">
+            <!-- Content updated by JavaScript -->
+            <div class="flex flex-col justify-center items-center h-full text-center p-10">
+                <div class="animate-pulse text-xl text-gray-400">앱 로딩 중...</div>
+            </div>
+        </div>
+
+        <!-- Teacher Controls and Settings -->
+        <div class="mt-8 p-6 bg-white rounded-xl shadow-lg border border-gray-200">
+            <h2 class="text-2xl font-semibold text-gray-800 mb-4">교사 제어 및 설정</h2>
+            
+            <!-- Timing Control -->
+            <div class="mb-4 flex items-center bg-yellow-50 p-3 rounded-lg border border-yellow-200">
+                <label for="flash-duration-input" class="text-lg font-medium text-gray-700 w-32 shrink-0">속도 조절:</label>
+                <input type="number" id="flash-duration-input" value="10" min="10" class="flex-grow ml-3 p-2 border border-yellow-300 rounded-lg focus:ring-yellow-500 focus:border-yellow-500 text-right" placeholder="밀리초">
+                <span class="ml-2 text-gray-600">ms (밀리초)</span>
+                <p class="text-sm text-yellow-700 ml-4 hidden md:block">(10ms부터 가능)</p>
+            </div>
+
+            <!-- Quiz Flow Buttons (나타나기, 보이기, 다음 단어) -->
+            <div class="grid grid-cols-3 gap-4 mb-4">
+                <button id="appear-btn" class="bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 rounded-xl shadow-md transition duration-150 transform hover:scale-[1.02] disabled:opacity-50 disabled:cursor-not-allowed">
+                    <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6 inline-block mr-2" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z" /></svg>
+                    나타나기
+                </button>
+                <button id="show-btn" class="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-3 rounded-xl shadow-md transition duration-150 transform hover:scale-[1.02] disabled:opacity-50 disabled:cursor-not-allowed">
+                    <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6 inline-block mr-2" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" /><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" /></svg>
+                    보이기
+                </button>
+                <button id="next-word-btn" class="bg-green-600 hover:bg-green-700 text-white font-bold py-3 rounded-xl shadow-md transition duration-150 transform hover:scale-[1.02] disabled:opacity-50 disabled:cursor-not-allowed">
+                    <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6 inline-block mr-2" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 5l7 7-7 7M5 5l7 7-7 7" /></svg>
+                    다음 단어
+                </button>
+            </div>
+            
+            <!-- Word List Toggle Button -->
+            <button id="toggle-list-btn" class="w-full bg-gray-200 hover:bg-gray-300 text-gray-800 font-medium py-2 rounded-xl transition duration-150 mt-2">
+                ▼ 입력창 보이기 (교사용)
+            </button>
+            
+            <!-- Word List Input Area -->
+            <div id="input-container" class="mt-4 hidden border-t pt-4">
+                <label for="word-list-input" class="block text-xl font-medium text-gray-700 mb-2">
+                    단어 목록 입력 <span class="text-sm text-gray-500 ml-2">(쉼표(,)로 구분)</span>
+                </label>
+                <textarea id="word-list-input" rows="10" placeholder="예시:&#10;Apple, Banana, Vocabulary, Memory, Focus" class="w-full p-3 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 resize-none"></textarea>
+                
+                <button id="save-btn" class="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-3 rounded-xl shadow-lg transition duration-150 transform hover:scale-[1.01] mt-3">
+                    단어 목록 저장 및 업데이트
+                </button>
+                <p id="save-status" class="mt-2 text-sm text-center text-gray-500"></p>
+            </div>
+        </div>
+
+    </div>
+</body>
+</html>
